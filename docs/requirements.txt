@@ -1,0 +1,8 @@
+sphinx==7.2.6
+sphinx-sitemap==2.7.1
+pyre-extensions
+sphinx-design
+sphinx_copybutton
+# torch
+# PyTorch Theme
+pytorch_sphinx_theme2==0.3.0

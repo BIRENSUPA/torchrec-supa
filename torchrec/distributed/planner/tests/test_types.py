@@ -1,0 +1,1673 @@
+#!/usr/bin/env python3
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+# pyre-strict
+
+import unittest
+from copy import deepcopy
+from typing import cast, Dict, Optional
+from unittest.mock import MagicMock, patch
+
+import torch
+from torch import multiprocessing
+from torchrec.distributed.embedding_types import EmbeddingComputeKernel
+from torchrec.distributed.embeddingbag import EmbeddingBagCollectionSharder
+from torchrec.distributed.planner import EmbeddingShardingPlanner
+from torchrec.distributed.planner.enumerators import EmbeddingEnumerator
+from torchrec.distributed.planner.perf_models import NoopPerfModel
+from torchrec.distributed.planner.storage_reservations import (
+    HeuristicalStorageReservation,
+)
+from torchrec.distributed.planner.types import (
+    BasicCommsBandwidths,
+    CustomTopologyData,
+    HardwareConfig,
+    hash_planner_context_inputs,
+    KernelConfig,
+    ParameterConstraints,
+    Shard,
+    ShardingOption,
+    Storage,
+    Topology,
+    TopologyFactory,
+    TrainerConfig,
+)
+from torchrec.distributed.test_utils.multi_process import (
+    MultiProcessContext,
+    MultiProcessTestBase,
+)
+from torchrec.distributed.types import (
+    BoundsCheckMode,
+    CacheAlgorithm,
+    CacheParams,
+    DataType,
+    KeyValueParams,
+    ShardingType,
+)
+from torchrec.modules.embedding_configs import EmbeddingBagConfig, EmbeddingConfig
+from torchrec.modules.embedding_modules import (
+    EmbeddingBagCollection,
+    EmbeddingCollection,
+)
+from torchrec.modules.mc_embedding_modules import (
+    ManagedCollisionCollection,
+    ManagedCollisionEmbeddingBagCollection,
+    ManagedCollisionEmbeddingCollection,
+)
+from torchrec.modules.mc_modules import (
+    DistanceLFU_EvictionPolicy,
+    ManagedCollisionModule,
+    MCHManagedCollisionModule,
+)
+
+
+class TestShardingOption(unittest.TestCase):
+    def test_hash_sharding_option(self) -> None:
+        shard_size = [10000, 80]
+        shard_offsets = [[0, 0], [0, 80]]
+        sharding_option: ShardingOption = ShardingOption(
+            name="table_0",
+            tensor=torch.empty(
+                (10000, 160), dtype=torch.float16, device=torch.device("meta")
+            ),
+            module=("ebc", MagicMock()),
+            input_lengths=MagicMock(),
+            batch_size=MagicMock(),
+            sharding_type=ShardingType.COLUMN_WISE.value,
+            partition_by=MagicMock(),
+            compute_kernel=EmbeddingComputeKernel.FUSED.value,
+            shards=[Shard(size=shard_size, offset=offset) for offset in shard_offsets],
+            cache_params=CacheParams(
+                algorithm=CacheAlgorithm.LRU,
+                load_factor=0.5,
+                reserved_memory=0.0,
+                precision=DataType.FP16,
+                prefetch_pipeline=True,
+            ),
+            enforce_hbm=True,
+            stochastic_rounding=False,
+            bounds_check_mode=BoundsCheckMode.WARNING,
+        )
+        self.assertTrue(map(hash, [sharding_option]))
+
+    def test_module_pooled_ebc(self) -> None:
+        eb_config = EmbeddingBagConfig(
+            name="table_0",
+            embedding_dim=160,
+            num_embeddings=10000,
+            feature_names=["f1"],
+            data_type=DataType.FP16,
+        )
+        ebc = EmbeddingBagCollection(tables=[eb_config])
+
+        sharding_option: ShardingOption = ShardingOption(
+            name="table_0",
+            tensor=torch.empty(
+                (10000, 160), dtype=torch.float16, device=torch.device("meta")
+            ),
+            module=("ebc", ebc),
+            input_lengths=MagicMock(),
+            batch_size=MagicMock(),
+            sharding_type=ShardingType.COLUMN_WISE.value,
+            partition_by=MagicMock(),
+            compute_kernel=EmbeddingComputeKernel.FUSED.value,
+            shards=[
+                Shard(size=[10000, 80], offset=offset) for offset in [[0, 0], [0, 80]]
+            ],
+        )
+        self.assertEqual(sharding_option.is_pooled, True)
+
+    def test_module_pooled_mch_ebc(self) -> None:
+        eb_config = EmbeddingBagConfig(
+            name="table_0",
+            embedding_dim=160,
+            num_embeddings=10000,
+            feature_names=["f1"],
+            data_type=DataType.FP16,
+        )
+        ebc = EmbeddingBagCollection(tables=[eb_config])
+        mc_modules = {
+            "table_0": cast(
+                ManagedCollisionModule,
+                MCHManagedCollisionModule(
+                    zch_size=10000,
+                    device=torch.device("meta"),
+                    eviction_interval=1,
+                    eviction_policy=DistanceLFU_EvictionPolicy(),
+                ),
+            ),
+        }
+        mcc = ManagedCollisionCollection(
+            managed_collision_modules=mc_modules,
+            embedding_configs=[eb_config],
+        )
+        mch_ebc = ManagedCollisionEmbeddingBagCollection(ebc, mcc)
+
+        sharding_option: ShardingOption = ShardingOption(
+            name="table_0",
+            tensor=torch.empty(
+                (10000, 80), dtype=torch.float16, device=torch.device("meta")
+            ),
+            module=("mch_ebc", mch_ebc),
+            input_lengths=MagicMock(),
+            batch_size=MagicMock(),
+            sharding_type=ShardingType.COLUMN_WISE.value,
+            partition_by=MagicMock(),
+            compute_kernel=EmbeddingComputeKernel.FUSED.value,
+            shards=[
+                Shard(size=[10000, 80], offset=offset) for offset in [[0, 0], [0, 80]]
+            ],
+        )
+        self.assertEqual(sharding_option.is_pooled, True)
+
+    def test_module_pooled_ec(self) -> None:
+        e_config = EmbeddingConfig(
+            name="table_0",
+            embedding_dim=80,
+            num_embeddings=10000,
+            feature_names=["f1"],
+            data_type=DataType.FP16,
+        )
+        ec = EmbeddingCollection(tables=[e_config])
+
+        shard_size = [10000, 80]
+        shard_offsets = [[0, 0], [0, 80]]
+        sharding_option: ShardingOption = ShardingOption(
+            name="table_0",
+            tensor=torch.empty(
+                (10000, 160), dtype=torch.float16, device=torch.device("meta")
+            ),
+            module=("ec", ec),
+            input_lengths=MagicMock(),
+            batch_size=MagicMock(),
+            sharding_type=ShardingType.COLUMN_WISE.value,
+            partition_by=MagicMock(),
+            compute_kernel=EmbeddingComputeKernel.FUSED.value,
+            shards=[Shard(size=shard_size, offset=offset) for offset in shard_offsets],
+        )
+        self.assertEqual(sharding_option.is_pooled, False)
+
+    def test_module_pooled_mch_ec(self) -> None:
+        e_config = EmbeddingConfig(
+            name="table_0",
+            embedding_dim=80,
+            num_embeddings=10000,
+            feature_names=["f1"],
+            data_type=DataType.FP16,
+        )
+        ec = EmbeddingCollection(tables=[e_config])
+        mc_modules = {
+            "table_0": cast(
+                ManagedCollisionModule,
+                MCHManagedCollisionModule(
+                    zch_size=10000,
+                    device=torch.device("meta"),
+                    eviction_interval=1,
+                    eviction_policy=DistanceLFU_EvictionPolicy(),
+                ),
+            ),
+        }
+        mcc = ManagedCollisionCollection(
+            managed_collision_modules=mc_modules,
+            embedding_configs=[e_config],
+        )
+        mch_ec = ManagedCollisionEmbeddingCollection(ec, mcc)
+
+        shard_size = [10000, 80]
+        shard_offsets = [[0, 0], [0, 80]]
+        sharding_option: ShardingOption = ShardingOption(
+            name="table_0",
+            tensor=torch.empty(
+                (10000, 160), dtype=torch.float16, device=torch.device("meta")
+            ),
+            module=("mch_ec", mch_ec),
+            input_lengths=MagicMock(),
+            batch_size=MagicMock(),
+            sharding_type=ShardingType.COLUMN_WISE.value,
+            partition_by=MagicMock(),
+            compute_kernel=EmbeddingComputeKernel.FUSED.value,
+            shards=[Shard(size=shard_size, offset=offset) for offset in shard_offsets],
+        )
+        self.assertEqual(sharding_option.is_pooled, False)
+
+
+class TestTopologyHash(unittest.TestCase):
+    def test_hash_equality(self) -> None:
+        # Create two identical Topology instances
+        topology1 = Topology(
+            world_size=2,
+            compute_device="cuda",
+            hbm_cap=1024 * 1024 * 2,
+            local_world_size=2,
+        )
+
+        topology2 = Topology(
+            world_size=2,
+            compute_device="cuda",
+            hbm_cap=1024 * 1024 * 2,
+            local_world_size=2,
+        )
+
+        # Verify that the hash values are equal
+        self.assertEqual(
+            topology1._hash(),
+            topology2._hash(),
+            "Hashes should be equal for identical Topology instances",
+        )
+
+    def test_hash_inequality(self) -> None:
+        # Create two different Topology instances
+        topology1 = Topology(
+            world_size=2,
+            compute_device="cuda",
+            hbm_cap=1024 * 1024 * 2,
+            local_world_size=2,
+        )
+
+        topology2 = Topology(
+            world_size=4,  # Different world_size
+            compute_device="cuda",
+            hbm_cap=1024 * 1024 * 2,
+            local_world_size=2,
+        )
+
+        # Verify that the hash values are different
+        self.assertNotEqual(
+            topology1._hash(),
+            topology2._hash(),
+            "Hashes should be different for different Topology instances",
+        )
+
+
+class TestParameterConstraintsHash(unittest.TestCase):
+
+    def test_hash_equality(self) -> None:
+        # Create two identical instances
+        pc1 = ParameterConstraints(
+            sharding_types=["type1", "type2"],
+            compute_kernels=["kernel1"],
+            min_partition=4,
+            pooling_factors=[1.0, 2.0],
+            num_poolings=[1.0],
+            batch_sizes=[32],
+            is_weighted=True,
+            cache_params=CacheParams(),
+            enforce_hbm=True,
+            stochastic_rounding=False,
+            bounds_check_mode=BoundsCheckMode(1),
+            feature_names=["feature1", "feature2"],
+            output_dtype=DataType.FP32,
+            device_group="cuda",
+            key_value_params=KeyValueParams(),
+        )
+
+        pc2 = deepcopy(pc1)
+
+        self.assertEqual(
+            hash(pc1), hash(pc2), "Hashes should be equal for identical instances"
+        )
+
+    def test_hash_inequality(self) -> None:
+        # Create two different instances
+        pc1 = ParameterConstraints(
+            sharding_types=["type1"],
+            compute_kernels=["kernel1"],
+            min_partition=4,
+            pooling_factors=[1.0],
+            num_poolings=[1.0],
+            batch_sizes=[32],
+            is_weighted=True,
+            cache_params=CacheParams(),
+            enforce_hbm=True,
+            stochastic_rounding=False,
+            bounds_check_mode=BoundsCheckMode(1),
+            feature_names=["feature1"],
+            output_dtype=DataType.FP32,
+            device_group="cuda",
+            key_value_params=KeyValueParams(),
+        )
+
+        pc2 = ParameterConstraints(
+            sharding_types=["type2"],
+            compute_kernels=["kernel2"],
+            min_partition=8,
+            pooling_factors=[2.0],
+            num_poolings=[2.0],
+            batch_sizes=[64],
+            is_weighted=False,
+            cache_params=CacheParams(),
+            enforce_hbm=False,
+            stochastic_rounding=True,
+            bounds_check_mode=BoundsCheckMode(1),
+            feature_names=["feature2"],
+            output_dtype=DataType.FP16,
+            device_group="cpu",
+            key_value_params=KeyValueParams(),
+        )
+
+        self.assertNotEqual(
+            hash(pc1), hash(pc2), "Hashes should be different for different instances"
+        )
+
+    def test_hash_equality_with_non_none_cache_and_key_value_params(self) -> None:
+        # Create two identical instances with non-None cache_params and key_value_params
+        cache_params1 = CacheParams(
+            algorithm=CacheAlgorithm.LRU,
+            load_factor=0.5,
+            reserved_memory=1024.0,
+            precision=DataType.FP16,
+            prefetch_pipeline=True,
+        )
+        key_value_params1 = KeyValueParams(
+            ssd_storage_directory="/tmp/ssd_storage",
+            ssd_rocksdb_write_buffer_size=1024,
+            ssd_rocksdb_shards=4,
+            l2_cache_size=8,
+        )
+
+        pc1 = ParameterConstraints(
+            sharding_types=["type1", "type2"],
+            compute_kernels=["kernel1"],
+            min_partition=4,
+            pooling_factors=[1.0, 2.0],
+            num_poolings=[1.0],
+            batch_sizes=[32],
+            is_weighted=True,
+            cache_params=cache_params1,
+            enforce_hbm=True,
+            stochastic_rounding=False,
+            bounds_check_mode=BoundsCheckMode(1),
+            feature_names=["feature1", "feature2"],
+            output_dtype=DataType.FP32,
+            device_group="cuda",
+            key_value_params=key_value_params1,
+        )
+
+        cache_params2 = deepcopy(cache_params1)
+        key_value_params2 = deepcopy(key_value_params1)
+
+        pc2 = ParameterConstraints(
+            sharding_types=["type1", "type2"],
+            compute_kernels=["kernel1"],
+            min_partition=4,
+            pooling_factors=[1.0, 2.0],
+            num_poolings=[1.0],
+            batch_sizes=[32],
+            is_weighted=True,
+            cache_params=cache_params2,
+            enforce_hbm=True,
+            stochastic_rounding=False,
+            bounds_check_mode=BoundsCheckMode(1),
+            feature_names=["feature1", "feature2"],
+            output_dtype=DataType.FP32,
+            device_group="cuda",
+            key_value_params=key_value_params2,
+        )
+
+        self.assertEqual(
+            hash(pc1),
+            hash(pc2),
+            "Hashes should be equal for identical instances with non-None cache_params and key_value_params",
+        )
+
+    def test_hash_inequality_with_non_none_cache_and_key_value_params(self) -> None:
+        # Create two different instances with different non-None cache_params and key_value_params
+        cache_params1 = CacheParams(
+            algorithm=CacheAlgorithm.LRU,
+            load_factor=0.5,
+            reserved_memory=1024.0,
+            precision=DataType.FP16,
+            prefetch_pipeline=True,
+        )
+        key_value_params1 = KeyValueParams(
+            ssd_storage_directory="/tmp/ssd_storage",
+            ssd_rocksdb_write_buffer_size=1024,
+            ssd_rocksdb_shards=4,
+            l2_cache_size=8,
+        )
+
+        pc1 = ParameterConstraints(
+            sharding_types=["type1"],
+            compute_kernels=["kernel1"],
+            min_partition=4,
+            pooling_factors=[1.0],
+            num_poolings=[1.0],
+            batch_sizes=[32],
+            is_weighted=True,
+            cache_params=cache_params1,
+            enforce_hbm=True,
+            stochastic_rounding=False,
+            bounds_check_mode=BoundsCheckMode(1),
+            feature_names=["feature1"],
+            output_dtype=DataType.FP32,
+            device_group="cuda",
+            key_value_params=key_value_params1,
+        )
+
+        cache_params2 = CacheParams(
+            algorithm=CacheAlgorithm.LFU,
+            load_factor=0.8,
+            reserved_memory=2048.0,
+            precision=DataType.FP32,
+            prefetch_pipeline=False,
+        )
+        key_value_params2 = KeyValueParams(
+            ssd_storage_directory="/tmp/different_storage",
+            ssd_rocksdb_write_buffer_size=2048,
+            ssd_rocksdb_shards=8,
+            l2_cache_size=16,
+        )
+
+        pc2 = ParameterConstraints(
+            sharding_types=["type2"],
+            compute_kernels=["kernel2"],
+            min_partition=8,
+            pooling_factors=[2.0],
+            num_poolings=[2.0],
+            batch_sizes=[64],
+            is_weighted=False,
+            cache_params=cache_params2,
+            enforce_hbm=False,
+            stochastic_rounding=True,
+            bounds_check_mode=BoundsCheckMode(1),
+            feature_names=["feature2"],
+            output_dtype=DataType.FP16,
+            device_group="cpu",
+            key_value_params=key_value_params2,
+        )
+
+        self.assertNotEqual(
+            hash(pc1),
+            hash(pc2),
+            "Hashes should be different for different instances with non-None cache_params and key_value_params",
+        )
+
+
+def _test_hashing_consistency(
+    rank: int,
+    world_size: int,
+    backend: str,
+    return_hash_dict: Dict[str, int],
+    local_size: Optional[int] = None,
+) -> None:
+    with MultiProcessContext(rank, world_size, backend, local_size) as ctx:
+        topology = Topology(
+            local_world_size=8,
+            world_size=1,
+            compute_device="cuda",
+        )
+        batch_size = 128
+        enumerator = EmbeddingEnumerator(topology=topology, batch_size=batch_size)
+        eb_config = EmbeddingBagConfig(
+            name="table_0",
+            embedding_dim=160,
+            num_embeddings=10000,
+            feature_names=["f1"],
+            data_type=DataType.FP16,
+        )
+        module = EmbeddingBagCollection(
+            tables=[eb_config],
+            is_weighted=False,
+            device=torch.device(
+                "meta"
+            ),  # Using meta device for now since only getting search space
+        )
+        sharders = [EmbeddingBagCollectionSharder()]
+        # pyrefly: ignore[bad-argument-type]
+        enumerator.enumerate(module, sharders)
+        storage_reservation = HeuristicalStorageReservation(percentage=0.15)
+        constraints = {"table1": ParameterConstraints()}
+
+        storage_reservation.reserve(
+            topology=topology,
+            batch_size=batch_size,
+            module=module,
+            # pyrefly: ignore[bad-argument-type]
+            sharders=sharders,
+            constraints=constraints,
+        )
+        perf_model = NoopPerfModel(topology=topology)
+
+        planner1 = EmbeddingShardingPlanner(
+            topology=topology,
+            batch_size=batch_size,
+            enumerator=enumerator,
+            storage_reservation=storage_reservation,
+            performance_model=perf_model,
+            constraints=constraints,
+        )
+
+        h = planner1.hash_planner_context_inputs()
+        return_hash_dict[str(rank)] = h
+
+
+class TestHashPlannerContextInputsRounding(unittest.TestCase):
+    """Tests for device memory rounding in hash_planner_context_inputs."""
+
+    def _create_mock_enumerator(self) -> MagicMock:
+        """Create a mock enumerator with search space."""
+        enumerator = MagicMock()
+        enumerator.last_stored_search_space = [
+            MagicMock(
+                fqn="table_0",
+                sharding_type=ShardingType.TABLE_WISE.value,
+                compute_kernel=EmbeddingComputeKernel.FUSED.value,
+                shards=(),
+                cache_params=None,
+            )
+        ]
+        return enumerator
+
+    def _create_mock_storage_reservation(
+        self,
+        topology: Optional[Topology] = None,
+    ) -> MagicMock:
+        """Create a mock storage reservation with a real Topology."""
+        storage_reservation = MagicMock()
+        if topology is None:
+            topology = Topology(
+                world_size=2,
+                compute_device="cuda",
+                hbm_cap=1024 * 1024 * 1024,
+                local_world_size=2,
+            )
+        storage_reservation.last_reserved_topology = topology
+        return storage_reservation
+
+    def test_rounding_produces_same_hash_for_small_memory_differences(self) -> None:
+        """Test that small memory differences (within 1% tolerance) produce the same hash."""
+        # Setup: create two topologies with slightly different memory values
+        hbm_base = 1024 * 1024 * 1024  # 1 GB
+        # Small difference that should round to the same value
+        hbm_slightly_different = hbm_base + 1000  # 1000 bytes difference
+
+        topology1 = Topology(
+            world_size=2,
+            compute_device="cuda",
+            hbm_cap=hbm_base,
+            local_world_size=2,
+        )
+
+        topology2 = Topology(
+            world_size=2,
+            compute_device="cuda",
+            hbm_cap=hbm_slightly_different,
+            local_world_size=2,
+        )
+
+        enumerator = self._create_mock_enumerator()
+        storage_reservation = self._create_mock_storage_reservation()
+        batch_size = 128
+
+        # Execute: compute hashes for both topologies
+        hash1 = hash_planner_context_inputs(
+            topology=topology1,
+            batch_size=batch_size,
+            enumerator=enumerator,
+            storage_reservation=storage_reservation,
+            constraints=None,
+        )
+
+        hash2 = hash_planner_context_inputs(
+            topology=topology2,
+            batch_size=batch_size,
+            enumerator=enumerator,
+            storage_reservation=storage_reservation,
+            constraints=None,
+        )
+
+        # Assert: hashes should be equal due to rounding
+        self.assertEqual(
+            hash1,
+            hash2,
+            "Hashes should be equal for topologies with small memory differences",
+        )
+
+    def test_rounding_produces_different_hash_for_large_memory_differences(
+        self,
+    ) -> None:
+        """Test that large memory differences produce different hashes."""
+        # Setup: create two topologies with significantly different memory values
+        hbm_base = 1024 * 1024 * 1024  # 1 GB
+        hbm_significantly_different = hbm_base * 100
+
+        topology1 = Topology(
+            world_size=2,
+            compute_device="cuda",
+            hbm_cap=hbm_base,
+            local_world_size=2,
+        )
+
+        topology2 = Topology(
+            world_size=2,
+            compute_device="cuda",
+            hbm_cap=hbm_significantly_different,
+            local_world_size=2,
+        )
+
+        enumerator = self._create_mock_enumerator()
+        storage_reservation = self._create_mock_storage_reservation()
+        batch_size = 128
+
+        # Execute: compute hashes for both topologies
+        hash1 = hash_planner_context_inputs(
+            topology=topology1,
+            batch_size=batch_size,
+            enumerator=enumerator,
+            storage_reservation=storage_reservation,
+            constraints=None,
+        )
+
+        hash2 = hash_planner_context_inputs(
+            topology=topology2,
+            batch_size=batch_size,
+            enumerator=enumerator,
+            storage_reservation=storage_reservation,
+            constraints=None,
+        )
+
+        # Assert: hashes should be different due to significant memory difference
+        self.assertNotEqual(
+            hash1,
+            hash2,
+            "Hashes should be different for topologies with large memory differences",
+        )
+
+    def test_rounding_consistency_across_devices(self) -> None:
+        """Test that rounding is applied consistently across multiple devices."""
+        # Setup: create topologies with multiple devices having small memory variations
+        enumerator = self._create_mock_enumerator()
+        storage_reservation = self._create_mock_storage_reservation()
+        batch_size = 128
+
+        # Create two topologies with slightly different memory for all devices
+        topology1 = Topology(
+            world_size=4,
+            compute_device="cuda",
+            hbm_cap=1024 * 1024 * 1024,
+            local_world_size=4,
+        )
+
+        topology2 = Topology(
+            world_size=4,
+            compute_device="cuda",
+            hbm_cap=1024 * 1024 * 1024 + 500,  # Small difference
+            local_world_size=4,
+        )
+
+        # Execute: compute hashes for both topologies
+        hash1 = hash_planner_context_inputs(
+            topology=topology1,
+            batch_size=batch_size,
+            enumerator=enumerator,
+            storage_reservation=storage_reservation,
+            constraints=None,
+        )
+
+        hash2 = hash_planner_context_inputs(
+            topology=topology2,
+            batch_size=batch_size,
+            enumerator=enumerator,
+            storage_reservation=storage_reservation,
+            constraints=None,
+        )
+
+        # Assert: hashes should be equal due to rounding
+        self.assertEqual(
+            hash1,
+            hash2,
+            "Hashes should be equal for multi-device topologies with small memory differences",
+        )
+
+
+class TestHashPlannerContextInputsWithConstraints(unittest.TestCase):
+    """Tests for hash_planner_context_inputs with ParameterConstraints."""
+
+    def _create_mock_enumerator(self) -> MagicMock:
+        """Create a mock enumerator with search space."""
+        enumerator = MagicMock()
+        enumerator.last_stored_search_space = [
+            MagicMock(
+                fqn="table_0",
+                sharding_type=ShardingType.TABLE_WISE.value,
+                compute_kernel=EmbeddingComputeKernel.FUSED.value,
+                shards=(),
+                cache_params=None,
+                key_value_params=None,
+            )
+        ]
+        return enumerator
+
+    def _create_mock_storage_reservation(self) -> MagicMock:
+        """Create a mock storage reservation with a real Topology."""
+        storage_reservation = MagicMock()
+        storage_reservation.last_reserved_topology = Topology(
+            world_size=2,
+            compute_device="cuda",
+            hbm_cap=1024 * 1024 * 1024,
+            local_world_size=2,
+        )
+        return storage_reservation
+
+    def _create_topology(self) -> Topology:
+        """Create a standard topology for tests."""
+        return Topology(
+            world_size=2,
+            compute_device="cuda",
+            hbm_cap=1024 * 1024 * 1024,
+            local_world_size=2,
+        )
+
+    def test_hash_equality_with_identical_constraints(self) -> None:
+        """Test that identical constraints produce the same hash."""
+        # Setup: create two identical constraints
+        cache_params1 = CacheParams(
+            algorithm=CacheAlgorithm.LRU,
+            load_factor=0.5,
+            reserved_memory=1024.0,
+            precision=DataType.FP16,
+            prefetch_pipeline=True,
+        )
+        key_value_params1 = KeyValueParams(
+            ssd_storage_directory="/tmp/ssd_storage",
+            ssd_rocksdb_write_buffer_size=1024,
+            ssd_rocksdb_shards=4,
+            l2_cache_size=8,
+        )
+        constraints1 = {
+            "table_0": ParameterConstraints(
+                sharding_types=["table_wise"],
+                compute_kernels=["fused"],
+                cache_params=cache_params1,
+                key_value_params=key_value_params1,
+            )
+        }
+
+        cache_params2 = deepcopy(cache_params1)
+        key_value_params2 = deepcopy(key_value_params1)
+        constraints2 = {
+            "table_0": ParameterConstraints(
+                sharding_types=["table_wise"],
+                compute_kernels=["fused"],
+                cache_params=cache_params2,
+                key_value_params=key_value_params2,
+            )
+        }
+
+        enumerator = self._create_mock_enumerator()
+        storage_reservation = self._create_mock_storage_reservation()
+        topology = self._create_topology()
+        batch_size = 128
+
+        # Execute: compute hashes with identical constraints
+        hash1 = hash_planner_context_inputs(
+            topology=topology,
+            batch_size=batch_size,
+            enumerator=enumerator,
+            storage_reservation=storage_reservation,
+            constraints=constraints1,
+        )
+        hash2 = hash_planner_context_inputs(
+            topology=topology,
+            batch_size=batch_size,
+            enumerator=enumerator,
+            storage_reservation=storage_reservation,
+            constraints=constraints2,
+        )
+
+        # Assert: hashes should be equal
+        self.assertEqual(
+            hash1,
+            hash2,
+            "Hashes should be equal for identical constraints with cache_params and key_value_params",
+        )
+
+    def test_hash_inequality_with_different_constraints_cache_params(self) -> None:
+        """Test that different cache_params in constraints produce different hashes."""
+        # Setup: create two constraints with different cache_params
+        cache_params1 = CacheParams(
+            algorithm=CacheAlgorithm.LRU,
+            load_factor=0.5,
+            reserved_memory=1024.0,
+            precision=DataType.FP16,
+            prefetch_pipeline=True,
+        )
+        constraints1 = {
+            "table_0": ParameterConstraints(
+                sharding_types=["table_wise"],
+                compute_kernels=["fused"],
+                cache_params=cache_params1,
+                key_value_params=None,
+            )
+        }
+
+        cache_params2 = CacheParams(
+            algorithm=CacheAlgorithm.LFU,
+            load_factor=0.8,
+            reserved_memory=2048.0,
+            precision=DataType.FP32,
+            prefetch_pipeline=False,
+        )
+        constraints2 = {
+            "table_0": ParameterConstraints(
+                sharding_types=["table_wise"],
+                compute_kernels=["fused"],
+                cache_params=cache_params2,
+                key_value_params=None,
+            )
+        }
+
+        enumerator = self._create_mock_enumerator()
+        storage_reservation = self._create_mock_storage_reservation()
+        topology = self._create_topology()
+        batch_size = 128
+
+        # Execute: compute hashes with different cache_params
+        hash1 = hash_planner_context_inputs(
+            topology=topology,
+            batch_size=batch_size,
+            enumerator=enumerator,
+            storage_reservation=storage_reservation,
+            constraints=constraints1,
+        )
+        hash2 = hash_planner_context_inputs(
+            topology=topology,
+            batch_size=batch_size,
+            enumerator=enumerator,
+            storage_reservation=storage_reservation,
+            constraints=constraints2,
+        )
+
+        # Assert: hashes should be different
+        self.assertNotEqual(
+            hash1,
+            hash2,
+            "Hashes should be different for constraints with different cache_params",
+        )
+
+    def test_hash_inequality_with_different_constraints_kv_params(self) -> None:
+        """Test that different key_value_params in constraints produce different hashes."""
+        # Setup: create two constraints with different key_value_params
+        key_value_params1 = KeyValueParams(
+            ssd_storage_directory="/tmp/ssd_storage",
+            ssd_rocksdb_write_buffer_size=1024,
+            ssd_rocksdb_shards=4,
+            l2_cache_size=8,
+        )
+        constraints1 = {
+            "table_0": ParameterConstraints(
+                sharding_types=["table_wise"],
+                compute_kernels=["fused"],
+                cache_params=None,
+                key_value_params=key_value_params1,
+            )
+        }
+
+        key_value_params2 = KeyValueParams(
+            ssd_storage_directory="/tmp/different_storage",
+            ssd_rocksdb_write_buffer_size=2048,
+            ssd_rocksdb_shards=8,
+            l2_cache_size=16,
+        )
+        constraints2 = {
+            "table_0": ParameterConstraints(
+                sharding_types=["table_wise"],
+                compute_kernels=["fused"],
+                cache_params=None,
+                key_value_params=key_value_params2,
+            )
+        }
+
+        enumerator = self._create_mock_enumerator()
+        storage_reservation = self._create_mock_storage_reservation()
+        topology = self._create_topology()
+        batch_size = 128
+
+        # Execute: compute hashes with different key_value_params
+        hash1 = hash_planner_context_inputs(
+            topology=topology,
+            batch_size=batch_size,
+            enumerator=enumerator,
+            storage_reservation=storage_reservation,
+            constraints=constraints1,
+        )
+        hash2 = hash_planner_context_inputs(
+            topology=topology,
+            batch_size=batch_size,
+            enumerator=enumerator,
+            storage_reservation=storage_reservation,
+            constraints=constraints2,
+        )
+
+        # Assert: hashes should be different
+        self.assertNotEqual(
+            hash1,
+            hash2,
+            "Hashes should be different for constraints with different key_value_params",
+        )
+
+    def test_hash_inequality_constraints_none_vs_non_none(self) -> None:
+        """Test that None constraints vs non-None constraints produce different hashes."""
+        # Setup: create constraints with non-None values
+        cache_params = CacheParams(
+            algorithm=CacheAlgorithm.LRU,
+            load_factor=0.5,
+            reserved_memory=1024.0,
+            precision=DataType.FP16,
+            prefetch_pipeline=True,
+        )
+        constraints_non_none = {
+            "table_0": ParameterConstraints(
+                sharding_types=["table_wise"],
+                compute_kernels=["fused"],
+                cache_params=cache_params,
+                key_value_params=None,
+            )
+        }
+
+        enumerator = self._create_mock_enumerator()
+        storage_reservation = self._create_mock_storage_reservation()
+        topology = self._create_topology()
+        batch_size = 128
+
+        # Execute: compute hashes with None vs non-None constraints
+        hash_none = hash_planner_context_inputs(
+            topology=topology,
+            batch_size=batch_size,
+            enumerator=enumerator,
+            storage_reservation=storage_reservation,
+            constraints=None,
+        )
+        hash_non_none = hash_planner_context_inputs(
+            topology=topology,
+            batch_size=batch_size,
+            enumerator=enumerator,
+            storage_reservation=storage_reservation,
+            constraints=constraints_non_none,
+        )
+
+        # Assert: hashes should be different
+        self.assertNotEqual(
+            hash_none,
+            hash_non_none,
+            "Hashes should be different for None vs non-None constraints",
+        )
+
+    def test_hash_consistency_with_multiple_tables_in_constraints(self) -> None:
+        """Test hash consistency when constraints contain multiple tables with various param combinations."""
+        # Setup: create constraints with multiple tables
+        cache_params = CacheParams(
+            algorithm=CacheAlgorithm.LRU,
+            load_factor=0.5,
+            reserved_memory=1024.0,
+            precision=DataType.FP16,
+            prefetch_pipeline=True,
+        )
+        key_value_params = KeyValueParams(
+            ssd_storage_directory="/tmp/ssd_storage",
+            ssd_rocksdb_write_buffer_size=1024,
+            ssd_rocksdb_shards=4,
+            l2_cache_size=8,
+        )
+
+        constraints1 = {
+            "table_0": ParameterConstraints(
+                sharding_types=["table_wise"],
+                compute_kernels=["fused"],
+                cache_params=cache_params,
+                key_value_params=None,
+            ),
+            "table_1": ParameterConstraints(
+                sharding_types=["row_wise"],
+                compute_kernels=["fused"],
+                cache_params=None,
+                key_value_params=key_value_params,
+            ),
+            "table_2": ParameterConstraints(
+                sharding_types=["column_wise"],
+                compute_kernels=["fused"],
+                cache_params=cache_params,
+                key_value_params=key_value_params,
+            ),
+        }
+
+        # Create identical constraints
+        cache_params2 = deepcopy(cache_params)
+        key_value_params2 = deepcopy(key_value_params)
+
+        constraints2 = {
+            "table_0": ParameterConstraints(
+                sharding_types=["table_wise"],
+                compute_kernels=["fused"],
+                cache_params=cache_params2,
+                key_value_params=None,
+            ),
+            "table_1": ParameterConstraints(
+                sharding_types=["row_wise"],
+                compute_kernels=["fused"],
+                cache_params=None,
+                key_value_params=key_value_params2,
+            ),
+            "table_2": ParameterConstraints(
+                sharding_types=["column_wise"],
+                compute_kernels=["fused"],
+                cache_params=cache_params2,
+                key_value_params=key_value_params2,
+            ),
+        }
+
+        enumerator = self._create_mock_enumerator()
+        storage_reservation = self._create_mock_storage_reservation()
+        topology = self._create_topology()
+        batch_size = 128
+
+        # Execute: compute hashes with identical multi-table constraints
+        hash1 = hash_planner_context_inputs(
+            topology=topology,
+            batch_size=batch_size,
+            enumerator=enumerator,
+            storage_reservation=storage_reservation,
+            constraints=constraints1,
+        )
+        hash2 = hash_planner_context_inputs(
+            topology=topology,
+            batch_size=batch_size,
+            enumerator=enumerator,
+            storage_reservation=storage_reservation,
+            constraints=constraints2,
+        )
+
+        # Assert: hashes should be equal for identical constraints
+        self.assertEqual(
+            hash1,
+            hash2,
+            "Hashes should be equal for identical multi-table constraints",
+        )
+
+
+class TestConsistentHashingBetweenProcesses(MultiProcessTestBase):
+    # the proposal order might vary in github action so skip this test
+    def test_hash_consistency_disabled_in_oss_compatibility(self) -> None:
+        # planner
+        world_size = 2
+        return_hash_dict = multiprocessing.Manager().dict()
+        self._run_multi_process_test(
+            callable=_test_hashing_consistency,
+            world_size=world_size,
+            backend="nccl" if torch.cuda.is_available() else "gloo",
+            return_hash_dict=return_hash_dict,
+        )
+        hashes = return_hash_dict.values()
+        self.assertEqual(hashes[0], hashes[1], "hash values are different.")
+
+
+class TestHashStabilityAcrossMachines(unittest.TestCase):
+    """Tests that hash_planner_context_inputs produces stable hashes when
+    the same job runs on different machines with slightly different DDR.
+
+    Regression test for the cache-miss bug where MAST job restarts on
+    different machines produced different context hashes because
+    last_reserved_topology included unrounded DDR values.
+    """
+
+    def _create_mock_enumerator(
+        self,
+        with_real_shards: bool = False,
+    ) -> MagicMock:
+        enumerator = MagicMock()
+        if with_real_shards:
+            enumerator.last_stored_search_space = [
+                MagicMock(
+                    fqn="table_0",
+                    sharding_type=ShardingType.TABLE_WISE.value,
+                    compute_kernel=EmbeddingComputeKernel.FUSED.value,
+                    shards=[
+                        Shard(
+                            size=[1000, 64],
+                            offset=[0, 0],
+                            storage=Storage(hbm=256000, ddr=0, ssd=0),
+                            rank=0,
+                        ),
+                    ],
+                    cache_params=None,
+                ),
+            ]
+        else:
+            enumerator.last_stored_search_space = [
+                MagicMock(
+                    fqn="table_0",
+                    sharding_type=ShardingType.TABLE_WISE.value,
+                    compute_kernel=EmbeddingComputeKernel.FUSED.value,
+                    shards=(),
+                    cache_params=None,
+                ),
+            ]
+        return enumerator
+
+    def test_ddr_variation_in_reserved_topology_does_not_change_hash(
+        self,
+    ) -> None:
+        """Simulates the production bug: two machines report slightly
+        different DDR capacity (~283.34 GB vs ~283.35 GB).  The hash
+        must be identical because both round to the same 300 GB bucket.
+        """
+        DDR_MACHINE_A = 304_243_365_376  # ~283.35 GB
+        DDR_MACHINE_B = 304_233_892_864  # ~283.34 GB — different machine
+
+        topology_a = Topology(
+            world_size=8,
+            compute_device="cuda",
+            hbm_cap=191_503_138_816,
+            ddr_cap=DDR_MACHINE_A,
+            local_world_size=2,
+        )
+        topology_b = Topology(
+            world_size=8,
+            compute_device="cuda",
+            hbm_cap=191_503_138_816,
+            ddr_cap=DDR_MACHINE_B,
+            local_world_size=2,
+        )
+
+        enumerator = self._create_mock_enumerator()
+
+        # Simulate FixedPercentageStorageReservation: deepcopy + reduce HBM
+        reserved_a = deepcopy(topology_a)
+        reserved_b = deepcopy(topology_b)
+        for t in [reserved_a, reserved_b]:
+            for d in t.devices:
+                d.storage.hbm = int(0.7 * d.storage.hbm)
+
+        sr_a = MagicMock()
+        sr_a.__class__.__name__ = "FixedPercentageStorageReservation"
+        sr_a.last_reserved_topology = reserved_a
+
+        sr_b = MagicMock()
+        sr_b.__class__.__name__ = "FixedPercentageStorageReservation"
+        sr_b.last_reserved_topology = reserved_b
+
+        hash_a = hash_planner_context_inputs(
+            topology=topology_a,
+            batch_size=3072,
+            enumerator=enumerator,
+            storage_reservation=sr_a,
+            constraints=None,
+        )
+        hash_b = hash_planner_context_inputs(
+            topology=topology_b,
+            batch_size=3072,
+            enumerator=enumerator,
+            storage_reservation=sr_b,
+            constraints=None,
+        )
+
+        self.assertEqual(
+            hash_a,
+            hash_b,
+            f"Hash should be stable across machines with small DDR differences "
+            f"(DDR_A={DDR_MACHINE_A}, DDR_B={DDR_MACHINE_B})",
+        )
+
+    def test_large_ddr_difference_changes_hash(self) -> None:
+        """A genuinely different DDR capacity (e.g. 256 GB vs 512 GB)
+        should produce a different hash.
+        """
+        topology_small = Topology(
+            world_size=2,
+            compute_device="cuda",
+            ddr_cap=256 * 1024**3,
+            local_world_size=2,
+        )
+        topology_large = Topology(
+            world_size=2,
+            compute_device="cuda",
+            ddr_cap=512 * 1024**3,
+            local_world_size=2,
+        )
+
+        enumerator = self._create_mock_enumerator()
+
+        sr_small = MagicMock()
+        sr_small.last_reserved_topology = deepcopy(topology_small)
+        sr_large = MagicMock()
+        sr_large.last_reserved_topology = deepcopy(topology_large)
+
+        hash_small = hash_planner_context_inputs(
+            topology=topology_small,
+            batch_size=128,
+            enumerator=enumerator,
+            storage_reservation=sr_small,
+            constraints=None,
+        )
+        hash_large = hash_planner_context_inputs(
+            topology=topology_large,
+            batch_size=128,
+            enumerator=enumerator,
+            storage_reservation=sr_large,
+            constraints=None,
+        )
+
+        self.assertNotEqual(
+            hash_small,
+            hash_large,
+            "Hash should differ for genuinely different DDR capacities",
+        )
+
+    def test_hash_stable_with_real_shard_objects(self) -> None:
+        """Verify that real Shard objects (with Storage) produce stable
+        hashes regardless of topology DDR variation.
+        """
+        DDR_A = 304_243_365_376
+        DDR_B = 304_243_365_888  # differs by 512 bytes
+
+        results = []
+        for ddr in [DDR_A, DDR_B]:
+            topo = Topology(
+                world_size=2,
+                compute_device="cuda",
+                hbm_cap=191_503_138_816,
+                ddr_cap=ddr,
+                local_world_size=2,
+            )
+            enumerator = self._create_mock_enumerator(with_real_shards=True)
+            sr = MagicMock()
+            sr.last_reserved_topology = deepcopy(topo)
+            h = hash_planner_context_inputs(
+                topology=topo,
+                batch_size=128,
+                enumerator=enumerator,
+                storage_reservation=sr,
+                constraints=None,
+            )
+            results.append(h)
+
+        self.assertEqual(
+            results[0],
+            results[1],
+            "Hash should be stable with real Shard objects across DDR variation",
+        )
+
+
+class TestHardwareConfig(unittest.TestCase):
+    """Tests for HardwareConfig dataclass."""
+
+    def test_hardware_config_functionality(self) -> None:
+        """Test HardwareConfig instantiation and default values."""
+        with self.subTest("instantiation_with_values"):
+            config = HardwareConfig(
+                hbm_cap_bytes=80 * 1024**3,
+                ddr_cap_bytes=512 * 1024**3,
+                intra_host_bw=900 * 1024**3 / 1000,
+            )
+            self.assertEqual(config.hbm_cap_bytes, 80 * 1024**3)
+            self.assertEqual(config.ddr_cap_bytes, 512 * 1024**3)
+            self.assertEqual(config.intra_host_bw, 900 * 1024**3 / 1000)
+
+        with self.subTest("default_values"):
+            config = HardwareConfig()
+            self.assertIsNone(config.hbm_cap_bytes)
+            self.assertIsNone(config.ddr_cap_bytes)
+
+
+class TestTrainerConfig(unittest.TestCase):
+    """Tests for TrainerConfig dataclass."""
+
+    def test_trainer_config_functionality(self) -> None:
+        """Test TrainerConfig instantiation and validation."""
+        with self.subTest("instantiation_with_values"):
+            config = TrainerConfig(
+                world_size=8,
+                local_world_size=8,
+                pod_size=8,
+            )
+            self.assertEqual(config.world_size, 8)
+            self.assertEqual(config.local_world_size, 8)
+            self.assertEqual(config.pod_size, 8)
+
+        with self.subTest("validate_raises_when_world_size_is_none"):
+            config = TrainerConfig()
+            with self.assertRaises(ValueError) as context:
+                config.validate()
+            self.assertIn("world_size must be provided", str(context.exception))
+
+        with self.subTest("validate_raises_when_pod_size_greater_than_world_size"):
+            config = TrainerConfig(world_size=8, pod_size=16)
+            with self.assertRaises(ValueError) as context:
+                config.validate()
+            self.assertIn(
+                "pod_size (16) cannot be greater than world_size (8)",
+                str(context.exception),
+            )
+
+
+class TestKernelConfig(unittest.TestCase):
+    """Tests for KernelConfig dataclass."""
+
+    def test_kernel_config_functionality(self) -> None:
+        """Test KernelConfig instantiation and validation."""
+        with self.subTest("instantiation_with_values"):
+            config = KernelConfig(
+                compute_device="mtia",
+                bwd_compute_multiplier=2.5,
+            )
+            self.assertEqual(config.compute_device, "mtia")
+            self.assertEqual(config.bwd_compute_multiplier, 2.5)
+
+        with self.subTest("instantiation_with_hardware_based_bandwidth"):
+            config = KernelConfig(
+                compute_device="cuda",
+                use_hardware_based_bandwidth=True,
+            )
+            self.assertEqual(config.compute_device, "cuda")
+            self.assertTrue(config.use_hardware_based_bandwidth)
+            self.assertIsNone(config.generalized_comms_bandwidths)
+
+        with self.subTest("default_use_hardware_based_bandwidth_is_false"):
+            config = KernelConfig()
+            self.assertFalse(config.use_hardware_based_bandwidth)
+
+        with self.subTest("validate_raises_for_invalid_device"):
+            config = KernelConfig(compute_device="invalid_device")
+            with self.assertRaises(ValueError) as context:
+                config.validate()
+            self.assertIn("compute_device must be one of", str(context.exception))
+            self.assertIn("invalid_device", str(context.exception))
+
+
+class TestTopologyCreatedByFactory(unittest.TestCase):
+    """Tests for the created_by_factory flag on Topology."""
+
+    @patch("torchrec.distributed.planner.types.logging")
+    def test_direct_construction_sets_flag_false(self, mock_logging: MagicMock) -> None:
+        topology = Topology(world_size=2, compute_device="cuda")
+        self.assertFalse(topology._created_by_factory)
+
+    @patch("torchrec.distributed.planner.types.logging")
+    def test_direct_construction_logs_warning(self, mock_logging: MagicMock) -> None:
+        mock_logger = MagicMock()
+        mock_logging.getLogger.return_value = mock_logger
+        Topology(world_size=2, compute_device="cuda")
+        mock_logger.warning.assert_called_once()
+        self.assertIn("TopologyFactory", mock_logger.warning.call_args[0][0])
+
+    def test_factory_creation_sets_flag_true(self) -> None:
+        trainer_config = TrainerConfig(world_size=2, local_world_size=2)
+        kernel_config = KernelConfig(compute_device="cuda")
+        topology = TopologyFactory.create_topology(
+            trainer_config=trainer_config,
+            kernel_config=kernel_config,
+        )
+        self.assertTrue(topology._created_by_factory)
+
+    @patch("torchrec.distributed.planner.types.logging")
+    def test_explicit_flag_true_suppresses_warning(
+        self, mock_logging: MagicMock
+    ) -> None:
+        mock_logger = MagicMock()
+        mock_logging.getLogger.return_value = mock_logger
+        topology = Topology(
+            world_size=2, compute_device="cuda", created_by_factory=True
+        )
+        self.assertTrue(topology._created_by_factory)
+        mock_logger.warning.assert_not_called()
+
+
+class TestTopologyFactory(unittest.TestCase):
+    """Tests for TopologyFactory.create_topology method."""
+
+    def test_topology_creation_basics(self) -> None:
+        """Test basic topology creation scenarios."""
+        with self.subTest("create_topology_basic"):
+            trainer_config = TrainerConfig(world_size=8, local_world_size=8)
+            kernel_config = KernelConfig(compute_device="cuda")
+
+            topology = TopologyFactory.create_topology(
+                trainer_config=trainer_config,
+                kernel_config=kernel_config,
+            )
+
+            self.assertEqual(topology.world_size, 8)
+            self.assertEqual(topology.local_world_size, 8)
+            self.assertEqual(topology.compute_device, "cuda")
+
+        with self.subTest("create_topology_with_hardware_config"):
+            trainer_config = TrainerConfig(world_size=8, local_world_size=8)
+            hardware_config = HardwareConfig(hbm_cap_bytes=80 * 1024**3)
+            kernel_config = KernelConfig(compute_device="cuda")
+
+            topology = TopologyFactory.create_topology(
+                trainer_config=trainer_config,
+                hardware_config=hardware_config,
+                kernel_config=kernel_config,
+            )
+
+            self.assertEqual(topology.world_size, 8)
+            self.assertEqual(topology.devices[0].storage.hbm, 80 * 1024**3)
+
+        with self.subTest("pod_size_from_trainer_config"):
+            trainer_config = TrainerConfig(
+                world_size=16,
+                local_world_size=8,
+                pod_size=2,
+            )
+
+            topology = TopologyFactory.create_topology(trainer_config=trainer_config)
+
+            # intra_group_size should be pod_size * local_world_size
+            self.assertEqual(topology.intra_group_size, 16)
+
+        with self.subTest("validation_called_on_configs"):
+            trainer_config = TrainerConfig(world_size=8, local_world_size=8)
+            kernel_config = KernelConfig(compute_device="invalid_device")
+
+            with self.assertRaises(ValueError) as context:
+                TopologyFactory.create_topology(
+                    trainer_config=trainer_config,
+                    kernel_config=kernel_config,
+                )
+            self.assertIn("compute_device must be one of", str(context.exception))
+
+    def test_topology_precedence_rules(self) -> None:
+        """Test precedence rules: trainer > hardware > defaults, dry-run overrides."""
+        with self.subTest("trainer_overrides_hardware_hbm"):
+            trainer_config = TrainerConfig(
+                world_size=8,
+                local_world_size=8,
+                hbm_cap_bytes=40 * 1024**3,
+            )
+            hardware_config = HardwareConfig(hbm_cap_bytes=80 * 1024**3)
+
+            topology = TopologyFactory.create_topology(
+                trainer_config=trainer_config,
+                hardware_config=hardware_config,
+            )
+
+            self.assertEqual(topology.devices[0].storage.hbm, 40 * 1024**3)
+
+        with self.subTest("dry_run_overrides_hbm_cap"):
+            trainer_config = TrainerConfig(
+                world_size=8,
+                local_world_size=8,
+                hbm_cap_bytes=80 * 1024**3,
+                is_dry_run=True,
+                dry_run_hbm_bytes=40 * 1024**3,
+            )
+            hardware_config = HardwareConfig(hbm_cap_bytes=100 * 1024**3)
+
+            topology = TopologyFactory.create_topology(
+                trainer_config=trainer_config,
+                hardware_config=hardware_config,
+            )
+
+            self.assertEqual(topology.devices[0].storage.hbm, 40 * 1024**3)
+
+        with self.subTest("dry_run_overrides_ddr_cap"):
+            trainer_config = TrainerConfig(
+                world_size=8,
+                local_world_size=8,
+                ddr_cap_bytes=512 * 1024**3,
+                is_dry_run=True,
+                dry_run_ddr_bytes=256 * 1024**3,
+            )
+            hardware_config = HardwareConfig(ddr_cap_bytes=1024 * 1024**3)
+
+            topology = TopologyFactory.create_topology(
+                trainer_config=trainer_config,
+                hardware_config=hardware_config,
+            )
+
+            self.assertEqual(topology.devices[0].storage.ddr, 256 * 1024**3)
+
+        with self.subTest("ssd_capacity_precedence"):
+            trainer_config = TrainerConfig(
+                world_size=8,
+                local_world_size=8,
+                ssd_cap_bytes=500 * 1024**3,
+            )
+            hardware_config = HardwareConfig(ssd_cap_bytes=1000 * 1024**3)
+
+            topology = TopologyFactory.create_topology(
+                trainer_config=trainer_config,
+                hardware_config=hardware_config,
+            )
+
+            self.assertEqual(topology.devices[0].storage.ssd, 500 * 1024**3)
+
+        with self.subTest("trainer_ssd_cap_zero_overrides_hardware"):
+            trainer_config = TrainerConfig(
+                world_size=8,
+                local_world_size=8,
+                ssd_cap_bytes=0,
+            )
+            hardware_config = HardwareConfig(ssd_cap_bytes=4 * 1024**4)
+
+            topology = TopologyFactory.create_topology(
+                trainer_config=trainer_config,
+                hardware_config=hardware_config,
+            )
+
+            self.assertEqual(topology.devices[0].storage.ssd, 0)
+
+        with self.subTest("custom_topology_data_ssd_cap"):
+            custom_data = CustomTopologyData(
+                data={"ssd_cap": [500 * 1024**3, 1000 * 1024**3]},
+                world_size=2,
+            )
+            trainer_config = TrainerConfig(
+                world_size=2,
+                local_world_size=2,
+                additional_params={"custom_topology_data": custom_data},
+            )
+
+            topology = TopologyFactory.create_topology(trainer_config=trainer_config)
+
+            self.assertEqual(topology.devices[0].storage.ssd, 500 * 1024**3)
+            self.assertEqual(topology.devices[1].storage.ssd, 1000 * 1024**3)
+
+        with self.subTest("custom_topology_data_from_additional_params"):
+            custom_data = CustomTopologyData(
+                data={"hbm_cap": [40 * 1024**3, 80 * 1024**3]},
+                world_size=2,
+            )
+            trainer_config = TrainerConfig(
+                world_size=2,
+                local_world_size=2,
+                additional_params={"custom_topology_data": custom_data},
+            )
+
+            topology = TopologyFactory.create_topology(trainer_config=trainer_config)
+
+            self.assertEqual(topology.devices[0].storage.hbm, 40 * 1024**3)
+            self.assertEqual(topology.devices[1].storage.hbm, 80 * 1024**3)
+
+    def test_topology_bandwidth_and_multipliers(self) -> None:
+        """Test bandwidth and multiplier configurations."""
+        with self.subTest("kernel_config_multipliers_applied"):
+            trainer_config = TrainerConfig(world_size=8, local_world_size=8)
+            kernel_config = KernelConfig(
+                compute_device="cuda",
+                bwd_compute_multiplier=3.0,
+                weighted_feature_bwd_compute_multiplier=2.5,
+                uneven_sharding_perf_multiplier=1.5,
+            )
+
+            topology = TopologyFactory.create_topology(
+                trainer_config=trainer_config,
+                kernel_config=kernel_config,
+            )
+
+            self.assertEqual(topology.bwd_compute_multiplier, 3.0)
+            self.assertEqual(topology.weighted_feature_bwd_compute_multiplier, 2.5)
+            self.assertEqual(topology.uneven_sharding_perf_multiplier, 1.5)
+
+        with self.subTest("generalized_comms_bandwidths_overrides_hardware_bw"):
+            trainer_config = TrainerConfig(world_size=8, local_world_size=8)
+            hardware_config = HardwareConfig(
+                intra_host_bw=100.0,
+                inter_host_bw=50.0,
+            )
+            custom_comms = BasicCommsBandwidths(
+                intra_host_bw=200.0,
+                inter_host_bw=100.0,
+            )
+            kernel_config = KernelConfig(
+                compute_device="cuda",
+                generalized_comms_bandwidths=custom_comms,
+            )
+
+            topology = TopologyFactory.create_topology(
+                trainer_config=trainer_config,
+                hardware_config=hardware_config,
+                kernel_config=kernel_config,
+            )
+
+            self.assertEqual(topology.intra_host_bw, 200.0)
+            self.assertEqual(topology.inter_host_bw, 100.0)
+
+        with self.subTest("hardware_bandwidths_used_when_no_generalized_comms"):
+            trainer_config = TrainerConfig(world_size=8, local_world_size=8)
+            hardware_config = HardwareConfig(
+                intra_host_bw=150.0,
+                inter_host_bw=75.0,
+            )
+            kernel_config = KernelConfig(
+                compute_device="cuda",
+                use_hardware_based_bandwidth=True,
+            )
+
+            topology = TopologyFactory.create_topology(
+                trainer_config=trainer_config,
+                hardware_config=hardware_config,
+                kernel_config=kernel_config,
+            )
+
+            self.assertEqual(topology.intra_host_bw, 150.0)
+            self.assertEqual(topology.inter_host_bw, 75.0)
+
+        with self.subTest("memory_bandwidths_from_hardware_config"):
+            trainer_config = TrainerConfig(world_size=8, local_world_size=8)
+            hardware_config = HardwareConfig(
+                hbm_mem_bw=1000.0,
+                ddr_mem_bw=200.0,
+                hbm_to_ddr_mem_bw=50.0,
+                ssd_mem_bw=10.0,
+            )
+            kernel_config = KernelConfig(
+                compute_device="cuda",
+                use_hardware_based_bandwidth=True,
+            )
+
+            topology = TopologyFactory.create_topology(
+                trainer_config=trainer_config,
+                hardware_config=hardware_config,
+                kernel_config=kernel_config,
+            )
+
+            self.assertEqual(topology.hbm_mem_bw, 1000.0)
+            self.assertEqual(topology.ddr_mem_bw, 200.0)
+            self.assertEqual(topology.hbm_to_ddr_mem_bw, 50.0)
+            self.assertEqual(topology.ssd_mem_bw, 10.0)
