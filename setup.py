@@ -74,7 +74,6 @@ def main(argv: List[str]) -> None:
             "*test",
             "examples",
             "*examples.*",
-            "*benchmarks",
             "*build",
             "*rfc",
         )

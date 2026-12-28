@@ -67,10 +67,6 @@ The adaptation covers single-/multi-device embedding-table training paths on SUP
 
 7. If you want to run a more complex example, please take a look at the upstream torchrec [DLRM example](https://github.com/facebookresearch/dlrm/blob/main/torchrec_dlrm/dlrm_main.py).
 
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for details about contributing to torchrec-supa!
-
 ## Citation
 
 If you're using TorchRec, please refer to BibTeX entry to cite this work:
@@ -94,5 +90,12 @@ series = {RecSys '22}
 }
 ```
 
-## License
-torchrec-supa is BSD licensed, as found in the [LICENSE](LICENSE) file.
+## License and Legal Notices
+
+- [LICENSE](LICENSE): BSD 3-Clause License, except for the third-party components listed in the notice below
+- [Copyright Notice](Copyright_Notice.md)
+- [Third-Party Open Source Software Notice](Third_Party_Open_Source_Software_Notice.md)
+
+## Security
+
+- [Security Policy](SECURITY.md) ([中文](SECURITY.zh.md))

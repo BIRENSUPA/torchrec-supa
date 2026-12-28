@@ -60,7 +60,6 @@ This guide demonstrates how to combine TorchRec's examples to build a **complete
 | [`prediction/`](./prediction/) | DLRM inference | Ranking Inference | `predict_using_torchrec.py` |
 | [`bert4rec/`](./bert4rec/) | Sequential recommendation | Alternative Model | `bert4rec_main.py` |
 | [`zch/`](./zch/) | Zero-collision hashing | Feature Engineering | `main.py`, `sparse_arch.py` |
-| [`sharding/`](./sharding/) | Sharding strategies tutorial | Learning | `sharding.ipynb`, `uvm.ipynb` |
 
 ## How Training Works: Visual Guide
 
@@ -798,9 +797,8 @@ dense = dense.to(device)
 ## Next Steps
 
 1. **Explore Individual Examples**: Start with the example most relevant to your use case
-2. **Run the Tutorials**: See `sharding/` for interactive Jupyter notebooks
-3. **Customize for Your Data**: Replace random data with your actual features
-4. **Scale Up**: Use TorchX for multi-node training
+2. **Customize for Your Data**: Replace random data with your actual features
+3. **Scale Up**: Use TorchX for multi-node training
 5. **Production Deploy**: Apply quantization and optimization patterns
 
 ## References
